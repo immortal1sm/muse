@@ -25,24 +25,27 @@ import GetSongs from './get-songs.js';
  * voice connection with local TTS.
  */
 
+interface UserSession {
+  buffer: Buffer;
+  speechStartedAt: number | null;
+  lastVoiceAt: number;
+  silenceTimer: NodeJS.Timeout | null;
+  chunkCount: number;
+}
+
 interface GuildListener {
   connection: VoiceConnection;
   replyPlayer: AudioPlayer;
   subscriptions: Map<string, {subscription: ReturnType<VoiceConnection['receiver']['subscribe']>; decoder: import('node:stream').Duplex}>;
-  buffer: Buffer;
-  speaking: boolean;
-  speechStartedAt: number | null;
-  lastVoiceAt: number;
-  silenceTimer: NodeJS.Timeout | null;
+  sessions: Map<string, UserSession>;
   busy: boolean;
-  pcmChunks: number;
 }
 
 const MIN_SPEECH_MS = () => 400;
 const SILENCE_MS = () => 1200;
 const MAX_UTTERANCE_MS = () => 12000;
 /** RMS amplitude above which a PCM chunk counts as speech (16-bit mono). */
-const VOICE_RMS_THRESHOLD = 800;
+const VOICE_RMS_THRESHOLD = 250;
 
 function monoS16le(pcm: Buffer, channelCount: number): Buffer {
   if (channelCount <= 1) {
@@ -128,13 +131,8 @@ export default class VoiceListener {
       connection,
       replyPlayer: new AudioPlayer(),
       subscriptions: new Map(),
-      buffer: Buffer.alloc(0),
-      speaking: false,
-      speechStartedAt: null,
-      lastVoiceAt: 0,
-      silenceTimer: null,
+      sessions: new Map(),
       busy: false,
-      pcmChunks: 0,
     };
 
     connection.subscribe(listener.replyPlayer);
@@ -157,13 +155,25 @@ export default class VoiceListener {
       return;
     }
 
-    if (listener.silenceTimer) {
-      clearTimeout(listener.silenceTimer);
+    for (const [id, session] of listener.sessions.entries()) {
+      if (session.silenceTimer) {
+        clearTimeout(session.silenceTimer);
+      }
+
+      listener.sessions.delete(id);
     }
 
     try {
       listener.replyPlayer.stop(true);
     } catch {}
+
+    for (const [id, session] of listener.sessions.entries()) {
+      if (session.silenceTimer) {
+        clearTimeout(session.silenceTimer);
+      }
+
+      listener.sessions.delete(id);
+    }
 
     for (const {subscription, decoder} of listener.subscriptions.values()) {
       try {
@@ -184,63 +194,87 @@ export default class VoiceListener {
       decoder.on('data', (pcm: Buffer): void => {
         this.onPcm(guildId, listener, userId, pcm);
       });
+      decoder.on('error', (error: Error): void => {
+        console.error(`[voice] decoder error user=${userId}: ${error.message}`);
+      });
       entry = {subscription, decoder};
       listener.subscriptions.set(userId, entry);
     }
 
-    // A fresh speaking start resets the utterance buffer window.
-    listener.buffer = Buffer.alloc(0);
-    listener.speaking = true;
-    listener.speechStartedAt = Date.now();
-    listener.lastVoiceAt = Date.now();
+    // Discord fires repeated 'start' bursts during one utterance; only start
+    // a new session when the previous speech is clearly old.
+    let session = listener.sessions.get(userId);
+    const now = Date.now();
+    if (session && now - session.lastVoiceAt > 2000) {
+      this.clearSession(listener, userId, session);
+      session = undefined;
+    }
+
+    if (!session) {
+      session = {
+        buffer: Buffer.alloc(0),
+        speechStartedAt: now,
+        lastVoiceAt: now,
+        silenceTimer: null,
+        chunkCount: 0,
+      };
+      listener.sessions.set(userId, session);
+    }
   }
 
   private onPcm(guildId: string, listener: GuildListener, userId: string, pcm: Buffer): void {
-    if (!listener.speaking) {
+    const session = listener.sessions.get(userId);
+    if (!session) {
       return;
     }
 
     const mono = monoS16le(pcm, 2);
-    const loud = rms(mono) > VOICE_RMS_THRESHOLD;
-    listener.pcmChunks++;
+    const level = rms(mono);
+    const loud = level > VOICE_RMS_THRESHOLD;
+    session.chunkCount++;
+
+    if (session.chunkCount % 100 === 1) {
+      console.error(`[voice] pcm user=${userId} chunkBytes=${pcm.length} rms=${Math.round(level)} loud=${String(loud)}`);
+    }
 
     if (loud) {
-      listener.buffer = Buffer.concat([listener.buffer, mono]);
-      listener.lastVoiceAt = Date.now();
+      session.buffer = Buffer.concat([session.buffer, mono]);
+      session.lastVoiceAt = Date.now();
 
-      if (listener.silenceTimer) {
-        clearTimeout(listener.silenceTimer);
-        listener.silenceTimer = null;
+      if (session.silenceTimer) {
+        clearTimeout(session.silenceTimer);
+        session.silenceTimer = null;
       }
 
-      const spokenMs = Date.now() - (listener.speechStartedAt ?? Date.now());
+      const spokenMs = Date.now() - (session.speechStartedAt ?? Date.now());
       if (spokenMs >= MAX_UTTERANCE_MS()) {
-        this.finalize(guildId, listener, userId);
+        this.finalize(guildId, listener, userId, session);
         return;
       }
     }
 
-    if (listener.buffer.length > 0 && !listener.silenceTimer) {
-      listener.silenceTimer = setTimeout(() => {
-        if (Date.now() - listener.lastVoiceAt >= SILENCE_MS()) {
-          this.finalize(guildId, listener, userId);
+    if (session.buffer.length > 0 && !session.silenceTimer) {
+      session.silenceTimer = setTimeout(() => {
+        if (Date.now() - session.lastVoiceAt >= SILENCE_MS()) {
+          this.finalize(guildId, listener, userId, session);
         }
       }, SILENCE_MS() + 50);
     }
   }
 
-  private finalize(guildId: string, listener: GuildListener, userId: string): void {
-    listener.speaking = false;
-    listener.speechStartedAt = null;
-
-    if (listener.silenceTimer) {
-      clearTimeout(listener.silenceTimer);
-      listener.silenceTimer = null;
+  private clearSession(listener: GuildListener, userId: string, session: UserSession): void {
+    if (session.silenceTimer) {
+      clearTimeout(session.silenceTimer);
     }
 
-    const audio = listener.buffer;
-    listener.buffer = Buffer.alloc(0);
-    console.error(`[voice] finalize user=${userId} chunks=${listener.pcmChunks} bytes=${audio.length}`);
+    listener.sessions.delete(userId);
+  }
+
+  private finalize(guildId: string, listener: GuildListener, userId: string, session: UserSession): void {
+    this.clearSession(listener, userId, session);
+
+    const audio = session.buffer;
+    console.error(`[voice] finalize user=${userId} chunks=${session.chunkCount} bytes=${audio.length}`);
 
     const spokenMs = ((audio.length / 2) / 48_000) * 1000;
     if (spokenMs < MIN_SPEECH_MS()) {

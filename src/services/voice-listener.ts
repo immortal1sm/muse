@@ -463,8 +463,11 @@ export default class VoiceListener {
       command = words.join(' ');
     }
 
-    // Accepted command: refresh the unlock window for this speaker.
-    listener.unlock = {userId, until: Date.now() + (this.config.VOICE_UNLOCK_SECONDS * 1000)};
+    // Accepted command: refresh the unlock window for this speaker, and
+    // schedule a notice so the user knows when the window has lapsed.
+    const windowEnds = Date.now() + (this.config.VOICE_UNLOCK_SECONDS * 1000);
+    listener.unlock = {userId, until: windowEnds};
+    this.scheduleUnlockExpiry(guildId, listener, windowEnds);
     console.error(`[voice] ${saidWakeWord ? 'wake word' : 'unlocked'} command from user=${userId}: "${command}"`);
     if (!command) {
       await this.playAudio(guildId, listener, chimeWav());
@@ -472,11 +475,16 @@ export default class VoiceListener {
     }
 
     const reply = await this.dispatch(guildId, listener, userId, command);
+    if (reply === null) {
+      console.error('[voice] not a command, dismissed');
+      return;
+    }
+
     console.error(`[voice] reply: "${reply}"`);
     await this.speak(guildId, listener, reply);
   }
 
-  private async dispatch(guildId: string, listener: GuildListener, userId: string, command: string): Promise<string> {
+  private async dispatch(guildId: string, listener: GuildListener, userId: string, command: string): Promise<string | null> {
     const player = this.playerManager.get(guildId);
     const lower = command.toLowerCase();
 
@@ -566,7 +574,8 @@ export default class VoiceListener {
       return player.loopCurrentSong ? 'Looping this song.' : 'Loop off.';
     }
 
-    return `You said: ${command.slice(0, 120)}. I did not recognize a command.`;
+    // Not a command: dismiss silently so chatter never gets replies.
+    return null;
   }
 
   private queueSong(player: Player, song: SongMetadata, channelId: string, requestedBy: string): boolean {
@@ -577,6 +586,19 @@ export default class VoiceListener {
       requestedBy,
     }, {immediate: wasEmpty});
     return wasEmpty;
+  }
+
+  /** When the unlock window lapses without a refresh, tell the user so they
+   * know to say the wake word again. A newer window (different token) cancels
+   * the pending notice. */
+  private scheduleUnlockExpiry(guildId: string, listener: GuildListener, token: number): void {
+    const delay = (token - Date.now()) + 500;
+    setTimeout(() => {
+      if (listener.unlock?.until === token) {
+        listener.unlock = null;
+        void this.speak(guildId, listener, 'Time is up. Say mr dj when you need me again.');
+      }
+    }, delay);
   }
 
   private async speak(guildId: string, listener: GuildListener, text: string): Promise<void> {

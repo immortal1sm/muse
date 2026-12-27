@@ -181,6 +181,23 @@ function normalizeGain(pcm: Buffer): Buffer {
   return out;
 }
 
+const DETECTOR_FRAME_SAMPLES = 1280; // 80 ms at 16 kHz
+const DETECTOR_FRAMES_PER_BATCH = 10; // ~800 ms per request
+
+/** 48 kHz mono int16 -> 16 kHz mono int16 by averaging each 3-sample group. */
+function decimateTo16k(mono48k: Buffer): Buffer {
+  const groups = Math.floor(mono48k.length / 6);
+  const out = Buffer.alloc(groups * 2);
+  for (let i = 0; i < groups; i++) {
+    const a = mono48k.readInt16LE(i * 6);
+    const b = mono48k.readInt16LE((i * 6) + 2);
+    const c = mono48k.readInt16LE((i * 6) + 4);
+    out.writeInt16LE(Math.round((a + b + c) / 3), i * 2);
+  }
+
+  return out;
+}
+
 @injectable()
 export default class VoiceListener {
   private readonly config: Config;
@@ -188,6 +205,7 @@ export default class VoiceListener {
   private readonly playerManager: PlayerManager;
   private readonly getSongs: GetSongs;
   private readonly listeners = new Map<string, GuildListener>();
+  private readonly detectorStreams = new Map<string, {frames: Buffer[]; pending: Buffer; inflight: boolean}>();
 
   constructor(@inject(TYPES.Config) config: Config,
     @inject(TYPES.Services.Voice) voice: VoiceService,
@@ -259,6 +277,12 @@ export default class VoiceListener {
       return;
     }
 
+    for (const key of [...this.detectorStreams.keys()]) {
+      if (key.startsWith(`${guildId}:`)) {
+        this.detectorStreams.delete(key);
+      }
+    }
+
     try {
       await prisma.setting.update({
         where: {guildId},
@@ -314,6 +338,12 @@ export default class VoiceListener {
       listener.subscriptions.set(userId, entry);
     }
 
+    if (this.config.VOICE_OWW_URL) {
+      // Detector mode: whisper sessions start lazily in onPcm once this user
+      // is unlocked, so only their audio ever reaches the STT.
+      return;
+    }
+
     // Discord fires repeated 'start' bursts during one utterance; only start
     // a new session when the previous speech is clearly old.
     let session = listener.sessions.get(userId);
@@ -341,28 +371,56 @@ export default class VoiceListener {
   }
 
   private onPcm(guildId: string, listener: GuildListener, userId: string, pcm: Buffer): void {
-    const session = listener.sessions.get(userId);
-    if (!session) {
+    const mono = monoS16le(pcm, 2);
+    this.feedDetector(guildId, listener, userId, mono);
+
+    let session = listener.sessions.get(userId);
+
+    if (this.config.VOICE_OWW_URL) {
+      // Detector mode: only audio from the currently unlocked user is
+      // buffered for whisper; everyone else costs nothing.
+      const unlocked = listener.unlock?.userId === userId && Date.now() < listener.unlock.until;
+      if (!unlocked) {
+        if (session) {
+          // Window expired mid-stream: drop whatever was buffered.
+          this.clearSession(listener, userId, session);
+        }
+
+        return;
+      }
+
+      if (!session) {
+        session = {
+          buffer: Buffer.alloc(0),
+          speechStartedAt: Date.now(),
+          lastVoiceAt: Date.now(),
+          endTimer: null,
+          chunkCount: 0,
+          maxRms: 0,
+        };
+        listener.sessions.set(userId, session);
+      }
+    } else if (!session) {
       return;
     }
 
-    const mono = monoS16le(pcm, 2);
-    const level = rms(mono);
-    session.chunkCount++;
-    session.maxRms = Math.max(session.maxRms, Math.round(level));
+    const active = session;
+    const level = rms(active.buffer.length > 0 ? mono : mono);
+    active.chunkCount++;
+    active.maxRms = Math.max(active.maxRms, Math.round(level));
 
-    if (session.chunkCount % 25 === 1) {
-      console.error(`[voice] pcm user=${userId} chunk=${session.chunkCount} bytes=${pcm.length} rms=${Math.round(level)}`);
+    if (active.chunkCount % 25 === 1) {
+      console.error(`[voice] pcm user=${userId} chunk=${active.chunkCount} bytes=${pcm.length} rms=${Math.round(level)}`);
     }
 
     // Keep every chunk once the session exists (Discord's speaking events
     // mark real speech): dropping quiet chunks clipped word onsets and hurt
     // transcription accuracy. The utterance ends via Discord's speaking-end
     // event plus a grace period, not via RMS silence detection.
-    session.buffer = Buffer.concat([session.buffer, mono]);
+    active.buffer = Buffer.concat([active.buffer, mono]);
 
-    if (Date.now() - (session.speechStartedAt ?? Date.now()) >= MAX_UTTERANCE_MS()) {
-      this.finalize(guildId, listener, userId, session);
+    if (Date.now() - (active.speechStartedAt ?? Date.now()) >= MAX_UTTERANCE_MS()) {
+      this.finalize(guildId, listener, userId, active);
     }
   }
 
@@ -393,6 +451,75 @@ export default class VoiceListener {
     }
 
     listener.sessions.delete(userId);
+  }
+
+  /** Feed 48 kHz mono PCM into the openWakeWord stream for this user. When
+   * the configured model crosses the threshold, treat it exactly like a
+   * spoken wake word: chime + open the unlock window. */
+  private feedDetector(guildId: string, listener: GuildListener, userId: string, mono48k: Buffer): void {
+    if (!this.config.VOICE_OWW_URL) {
+      return;
+    }
+
+    const key = `${guildId}:${userId}`;
+    let stream = this.detectorStreams.get(key);
+    if (!stream) {
+      stream = {frames: [], pending: Buffer.alloc(0), inflight: false};
+      this.detectorStreams.set(key, stream);
+    }
+
+    const mono16k = decimateTo16k(mono48k);
+    const combined = Buffer.concat([stream.pending, mono16k]);
+    const frameBytes = DETECTOR_FRAME_SAMPLES * 2;
+    const usableBytes = Math.floor(combined.length / frameBytes) * frameBytes;
+    for (let offset = 0; offset + frameBytes <= usableBytes; offset += frameBytes) {
+      stream.frames.push(combined.subarray(offset, offset + (DETECTOR_FRAME_SAMPLES * 2)));
+    }
+
+    stream.pending = combined.subarray(usableBytes);
+
+    if (stream.frames.length < DETECTOR_FRAMES_PER_BATCH || stream.inflight) {
+      return;
+    }
+
+    const batch = Buffer.concat(stream.frames.splice(0, stream.frames.length));
+    const streamRef = stream;
+    streamRef.inflight = true;
+    const body = JSON.stringify({userId: key, pcm_b64: batch.toString('base64')});
+    void fetch(`${this.config.VOICE_OWW_URL}/detect`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body,
+      signal: AbortSignal.timeout(5000),
+    }).then(async response => {
+      if (!response.ok) {
+        return;
+      }
+
+      const payload = (await response.json()) as {scores: Record<string, number>};
+      const score = payload.scores[this.config.VOICE_OWW_MODEL] ?? 0;
+      if (score >= this.config.VOICE_OWW_THRESHOLD) {
+        this.onDetectorWake(guildId, listener, userId, score);
+      }
+    }).catch(() => {
+      // Detector outages are non-fatal; the next batch retries.
+    }).finally(() => {
+      if (streamRef) {
+        streamRef.inflight = false;
+      }
+    });
+  }
+
+  private onDetectorWake(guildId: string, listener: GuildListener, userId: string, score: number): void {
+    const alreadyUnlocked = listener.unlock?.userId === userId && Date.now() < listener.unlock.until;
+    const windowEnds = Date.now() + (this.config.VOICE_UNLOCK_SECONDS * 1000);
+    listener.unlock = {userId, until: windowEnds};
+    this.scheduleUnlockExpiry(guildId, listener, windowEnds);
+    console.error(`[voice] wake detected user=${userId} score=${score.toFixed(3)}${alreadyUnlocked ? ' (already unlocked)' : ''}`);
+
+    if (!alreadyUnlocked) {
+      void this.playAudio(guildId, listener, chimeWav());
+    }
   }
 
   private finalize(guildId: string, listener: GuildListener, userId: string, session: UserSession): void {
@@ -462,7 +589,7 @@ export default class VoiceListener {
     }
 
     let command: string;
-    if (saidWakeWord) {
+    if (saidWakeWord || (listener.unlock?.userId === userId && wakeWords.every((word, index) => words[index]?.startsWith(word)))) {
       command = words.slice(wakeWords.length).join(' ');
     } else {
       command = words.join(' ');
@@ -601,7 +728,7 @@ export default class VoiceListener {
     setTimeout(() => {
       if (listener.unlock?.until === token) {
         listener.unlock = null;
-        void this.speak(guildId, listener, 'Time is up. Say mr dj when you need me again.');
+        void this.speak(guildId, listener, `Time is up. Say ${this.config.VOICE_WAKE_WORD} when you need me again.`);
       }
     }, delay);
   }

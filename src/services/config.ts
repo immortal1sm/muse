@@ -46,6 +46,9 @@ const CONFIG_MAP = {
   VOICE_WAKE_WORD: process.env.VOICE_WAKE_WORD ?? 'muse',
   VOICE_UNLOCK_SECONDS: parseInt(process.env.VOICE_UNLOCK_SECONDS ?? '15', 10),
   VOICE_DUCK_TARGET: parseInt(process.env.VOICE_DUCK_TARGET ?? '20', 10),
+  VOICE_OWW_URL: process.env.VOICE_OWW_URL ?? '',
+  VOICE_OWW_MODEL: process.env.VOICE_OWW_MODEL ?? 'hey_jarvis',
+  VOICE_OWW_THRESHOLD: parseFloat(process.env.VOICE_OWW_THRESHOLD ?? '0.5'),
 } as const;
 
 const BOT_ACTIVITY_TYPE_MAP = {
@@ -86,6 +89,9 @@ export default class Config {
   readonly VOICE_WAKE_WORD!: string;
   readonly VOICE_UNLOCK_SECONDS!: number;
   readonly VOICE_DUCK_TARGET!: number;
+  readonly VOICE_OWW_URL!: string;
+  readonly VOICE_OWW_MODEL!: string;
+  readonly VOICE_OWW_THRESHOLD!: number;
 
   constructor() {
     for (const [key, value] of Object.entries(CONFIG_MAP)) {

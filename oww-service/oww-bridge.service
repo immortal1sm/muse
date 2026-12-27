@@ -1,0 +1,13 @@
+[Unit]
+Description=openWakeWord detection service for Muse voice listener
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/oww
+ExecStart=/opt/oww/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 9000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

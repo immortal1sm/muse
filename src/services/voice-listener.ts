@@ -19,6 +19,7 @@ import GetSongs from './get-songs.js';
 import {getGuildSettings} from '../utils/get-guild-settings.js';
 import {prisma} from '../utils/db.js';
 import Player from './player.js';
+import {SongMetadata} from './player-types.js';
 
 /**
  * In-channel listening: taps the Discord voice connection's receiver, segments
@@ -42,6 +43,12 @@ interface Unlock {
   until: number;
 }
 
+interface PendingSelection {
+  userId: string;
+  options: SongMetadata[];
+  createdAt: number;
+}
+
 interface GuildListener {
   connection: VoiceConnection;
   replyPlayer: AudioPlayer;
@@ -50,8 +57,10 @@ interface GuildListener {
   unlock: Unlock | null;
   busy: boolean;
   savedAutoLeave: {secondsToWaitAfterQueueEmpties: number; leaveIfNoListeners: boolean};
+  pendingSelection: PendingSelection | null;
 }
 
+const SELECTION_TTL_MS = () => 60_000;
 const MIN_SPEECH_MS = () => 400;
 const END_GRACE_MS = () => 1500;
 const MAX_UTTERANCE_MS = () => 12000;
@@ -109,6 +118,37 @@ function pcmToWav(pcm: Buffer, sampleRate: number): Buffer {
   return Buffer.concat([header, pcm]);
 }
 
+/** A short two-note chime for wake-word activation, generated in code so
+ * activation costs no TTS round trip. */
+let chimeCache: Buffer | null = null;
+
+function chimeWav(): Buffer {
+  if (chimeCache) {
+    return chimeCache;
+  }
+
+  const sampleRate = 48_000;
+  const noteDuration = 0.18;
+  const notes = [659.25, 987.77]; // E5 then B5
+  const samplesPerNote = Math.round(sampleRate * noteDuration);
+  const pcm = Buffer.alloc(samplesPerNote * notes.length * 2);
+
+  notes.forEach((frequency, noteIndex) => {
+    for (let i = 0; i < samplesPerNote; i++) {
+      const t = i / sampleRate;
+      const fadeIn = Math.min(1, t / 0.02);
+      const fadeOut = Math.min(1, (noteDuration - t) / 0.04);
+      const envelope = Math.max(0, Math.min(fadeIn, fadeOut));
+      const value = Math.round(Math.sin(2 * Math.PI * frequency * t) * 12_000 * envelope);
+      const offset = ((noteIndex * samplesPerNote) + i) * 2;
+      pcm.writeInt16LE(value, offset);
+    }
+  });
+
+  chimeCache = pcmToWav(pcm, sampleRate);
+  return chimeCache;
+}
+
 @injectable()
 export default class VoiceListener {
   private readonly config: Config;
@@ -160,6 +200,7 @@ export default class VoiceListener {
       unlock: null,
       busy: false,
       savedAutoLeave,
+      pendingSelection: null,
     };
 
     connection.subscribe(listener.replyPlayer);
@@ -363,7 +404,10 @@ export default class VoiceListener {
 
     const words = normalize(transcript).split(' ');
     const wakeWords = normalize(this.config.VOICE_WAKE_WORD).split(' ');
-    const saidWakeWord = wakeWords.length > 0 && wakeWords.every((word, index) => words[index] === word);
+    // Whisper renders the wake word in variants ('Mr. DJing', 'Mister DJ');
+    // require each transcript word to START WITH the wake word instead of
+    // being exactly equal.
+    const saidWakeWord = wakeWords.length > 0 && wakeWords.every((word, index) => words[index]?.startsWith(word));
     const unlocked = listener.unlock !== null
       && listener.unlock.userId === userId
       && Date.now() < listener.unlock.until;
@@ -389,18 +433,43 @@ export default class VoiceListener {
     console.error(`[voice] ${saidWakeWord ? 'wake word' : 'unlocked'} command from user=${userId}: "${command}"`);
 
     if (!command) {
-      await this.speak(guildId, listener, 'Yes?');
+      await this.playAudio(guildId, listener, chimeWav());
       return;
     }
 
-    const reply = await this.dispatch(guildId, listener, command);
+    const reply = await this.dispatch(guildId, listener, userId, command);
     console.error(`[voice] reply: "${reply}"`);
     await this.speak(guildId, listener, reply);
   }
 
-  private async dispatch(guildId: string, listener: GuildListener, command: string): Promise<string> {
+  private async dispatch(guildId: string, listener: GuildListener, userId: string, command: string): Promise<string> {
     const player = this.playerManager.get(guildId);
     const lower = command.toLowerCase();
+
+    // Selection flow: an earlier 'play X' listed options and the user is
+    // picking one now ('play B', 'b', ...).
+    if (listener.pendingSelection) {
+      const fresh = Date.now() - listener.pendingSelection.createdAt < SELECTION_TTL_MS();
+      const pick = /^(?:play\s+|queue\s+)?([a-d])(\s|$)/.exec(lower);
+
+      if (!fresh) {
+        listener.pendingSelection = null;
+      } else if (listener.pendingSelection.userId === userId && pick) {
+        const index = pick[1]!.charCodeAt(0) - 97;
+        const option = listener.pendingSelection.options[index];
+        listener.pendingSelection = null;
+        if (option) {
+          this.queueSong(player, option, listener.connection.joinConfig.channelId ?? guildId, userId);
+          if (player.isQueueEmpty() && !player.getCurrent()) {
+            await player.play();
+          }
+
+          return `Queued ${option.title}.`;
+        }
+
+        return 'That option does not exist. Say the song name again.';
+      }
+    }
 
     if (/^(play|put on|queue)\b/.test(lower)) {
       const query = command.replace(/^(play|put on|queue)\s*/i, '').trim();
@@ -409,25 +478,17 @@ export default class VoiceListener {
       }
 
       try {
-        const [songs] = await this.getSongs.getSongs(query, 1, false);
+        const [songs] = await this.getSongs.getSongs(query, 5, false);
         if (songs.length === 0) {
           return `I could not find anything for ${query}.`;
         }
 
-        const queuedSong = {
-          ...songs[0],
-          addedInChannelId: listener.connection.joinConfig.channelId ?? guildId,
-          requestedBy: 'voice-wake-word',
-        };
-        const wasEmpty = player.isQueueEmpty() && !player.getCurrent();
-        player.add(queuedSong, {immediate: wasEmpty});
-        if (wasEmpty) {
-          await player.play();
-        }
-
-        return `Queued ${queuedSong.title}.`;
+        const options = songs.slice(0, 4);
+        listener.pendingSelection = {userId, options, createdAt: Date.now()};
+        const listed = options.map((song, index) => `${String.fromCharCode(97 + index)}: ${song.title}`).join('. ');
+        return `I found these. ${listed}. Which one? Say play A, B, C or D.`;
       } catch {
-        return 'I could not queue that track.';
+        return 'I could not search for that track.';
       }
     }
 
@@ -472,12 +533,28 @@ export default class VoiceListener {
     return `You said: ${command.slice(0, 120)}. I did not recognize a command.`;
   }
 
+  private queueSong(player: Player, song: SongMetadata, channelId: string, requestedBy: string): void {
+    player.add({
+      ...song,
+      addedInChannelId: channelId,
+      requestedBy,
+    }, {immediate: player.isQueueEmpty() && !player.getCurrent()});
+  }
+
   private async speak(guildId: string, listener: GuildListener, text: string): Promise<void> {
+    try {
+      const audio = await this.voice.synthesize(text);
+      await this.playAudio(guildId, listener, audio);
+    } catch {
+      // Speaking is best-effort; never crash the listener on TTS failures.
+    }
+  }
+
+  private async playAudio(guildId: string, listener: GuildListener, audio: Buffer): Promise<void> {
     const player = this.playerManager.get(guildId);
     const original = player.getVolume();
 
     try {
-      const audio = await this.voice.synthesize(text);
       this.fade(player, original, this.duckTarget(original));
       const resource = createAudioResource(Readable.from([audio]), {inputType: StreamType.Arbitrary, inlineVolume: false});
       listener.replyPlayer.play(resource);
@@ -486,7 +563,7 @@ export default class VoiceListener {
         setTimeout(resolve, 30_000); // Safety valve.
       });
     } catch {
-      // Speaking is best-effort; never crash the listener on TTS failures.
+      // Playing is best-effort; never crash the listener on failures.
     } finally {
       this.fade(player, player.getVolume(), original);
     }

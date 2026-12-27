@@ -33,11 +33,17 @@ interface UserSession {
   chunkCount: number;
 }
 
+interface Unlock {
+  userId: string;
+  until: number;
+}
+
 interface GuildListener {
   connection: VoiceConnection;
   replyPlayer: AudioPlayer;
   subscriptions: Map<string, {subscription: ReturnType<VoiceConnection['receiver']['subscribe']>; decoder: import('node:stream').Duplex}>;
   sessions: Map<string, UserSession>;
+  unlock: Unlock | null;
   busy: boolean;
 }
 
@@ -132,6 +138,7 @@ export default class VoiceListener {
       replyPlayer: new AudioPlayer(),
       subscriptions: new Map(),
       sessions: new Map(),
+      unlock: null,
       busy: false,
     };
 
@@ -287,7 +294,7 @@ export default class VoiceListener {
 
     listener.busy = true;
 
-    void this.handleUtterance(guildId, pcmToWav(audio, 48_000))
+    void this.handleUtterance(guildId, userId, pcmToWav(audio, 48_000))
       .catch(error => {
         console.error(`[voice] utterance failed: ${error instanceof Error ? error.message : String(error)}`);
         void this.speak(listener, 'Sorry, I could not process that.');
@@ -297,10 +304,11 @@ export default class VoiceListener {
       });
   }
 
-  private async handleUtterance(guildId: string, wav: Buffer): Promise<void> {
+  private async handleUtterance(guildId: string, userId: string, wav: Buffer): Promise<void> {
     const transcript = await this.voice.transcribe(wav, 'utterance.wav');
-    console.error(`[voice] transcript: "${transcript}"`);
-    if (!this.listeners.has(guildId)) {
+    console.error(`[voice] transcript user=${userId}: "${transcript}"`);
+    const listener = this.listeners.get(guildId);
+    if (!listener) {
       return;
     }
 
@@ -309,22 +317,32 @@ export default class VoiceListener {
       .replace(/\s+/g, ' ')
       .trim();
 
-    const wakeWords = normalize(this.config.VOICE_WAKE_WORD).split(' ');
     const words = normalize(transcript).split(' ');
-    const matched = wakeWords.length > 0 && wakeWords.every((word, index) => words[index] === word);
+    const wakeWords = normalize(this.config.VOICE_WAKE_WORD).split(' ');
+    const saidWakeWord = wakeWords.length > 0 && wakeWords.every((word, index) => words[index] === word);
+    const unlocked = listener.unlock !== null
+      && listener.unlock.userId === userId
+      && Date.now() < listener.unlock.until;
 
-    if (!matched) {
-      console.error(`[voice] wake word "${this.config.VOICE_WAKE_WORD}" not matched`);
-      return; // No wake word: ignore background chatter.
+    if (!saidWakeWord && !unlocked) {
+      console.error(`[voice] no wake word and not unlocked for user=${userId}`);
+      return; // Background chatter before any wake word.
     }
 
-    const listener = this.listeners.get(guildId);
-    if (!listener) {
-      return;
+    if (listener.unlock && listener.unlock.userId !== userId && Date.now() < listener.unlock.until) {
+      console.error(`[voice] locked to ${listener.unlock.userId}, ignoring user=${userId}`);
+      return; // Locked to another user until the unlock window expires.
     }
 
-    const command = words.slice(wakeWords.length).join(' ');
-    console.error(`[voice] wake word matched, command: "${command}"`);
+    let command: string;
+    if (saidWakeWord) {
+      command = words.slice(wakeWords.length).join(' ');
+    } else {
+      command = words.join(' ');
+    }
+
+    listener.unlock = {userId, until: Date.now() + (this.config.VOICE_UNLOCK_SECONDS * 1000)};
+    console.error(`[voice] ${saidWakeWord ? 'wake word' : 'unlocked'} command from user=${userId}: "${command}"`);
 
     if (!command) {
       await this.speak(listener, 'Yes?');

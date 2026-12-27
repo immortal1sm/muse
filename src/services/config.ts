@@ -44,6 +44,7 @@ const CONFIG_MAP = {
   VOICE_API_KEY: process.env.VOICE_API_KEY ?? '',
   VOICE_REQUEST_TIMEOUT_MS: parseInt(process.env.VOICE_REQUEST_TIMEOUT_MS ?? '120000', 10),
   VOICE_WAKE_WORD: process.env.VOICE_WAKE_WORD ?? 'muse',
+  VOICE_UNLOCK_SECONDS: parseInt(process.env.VOICE_UNLOCK_SECONDS ?? '15', 10),
 } as const;
 
 const BOT_ACTIVITY_TYPE_MAP = {
@@ -82,6 +83,7 @@ export default class Config {
   readonly VOICE_API_KEY!: string;
   readonly VOICE_REQUEST_TIMEOUT_MS!: number;
   readonly VOICE_WAKE_WORD!: string;
+  readonly VOICE_UNLOCK_SECONDS!: number;
 
   constructor() {
     for (const [key, value] of Object.entries(CONFIG_MAP)) {

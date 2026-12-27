@@ -244,8 +244,13 @@ export default class VoiceListener {
       console.error(`[voice] pcm user=${userId} chunkBytes=${pcm.length} rms=${Math.round(level)} loud=${String(loud)}`);
     }
 
+    // Keep every chunk once the session exists (Discord's speaking events
+    // mark real speech): dropping quiet chunks clipped word onsets and hurt
+    // transcription accuracy. RMS only marks ongoing speech for the
+    // silence-based end of the utterance.
+    session.buffer = Buffer.concat([session.buffer, mono]);
+
     if (loud) {
-      session.buffer = Buffer.concat([session.buffer, mono]);
       session.lastVoiceAt = Date.now();
 
       if (session.silenceTimer) {

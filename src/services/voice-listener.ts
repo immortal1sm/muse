@@ -498,6 +498,11 @@ export default class VoiceListener {
 
       const payload = (await response.json()) as {scores: Record<string, number>};
       const score = payload.scores[this.config.VOICE_OWW_MODEL] ?? 0;
+      const top = Object.entries(payload.scores).sort((a, b) => b[1] - a[1])[0];
+      if (top && top[1] > 0.1) {
+        console.error(`[voice] oww user=${userId} top=${top[0]}:${top[1].toFixed(3)} model(${this.config.VOICE_OWW_MODEL})=${score.toFixed(3)}`);
+      }
+
       if (score >= this.config.VOICE_OWW_THRESHOLD) {
         this.onDetectorWake(guildId, listener, userId, score);
       }

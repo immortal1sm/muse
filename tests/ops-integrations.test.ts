@@ -53,20 +53,21 @@ vi.mock('fluent-ffmpeg', () => ({
 vi.mock('prism-media', async () => {
   const {Transform} = await import('node:stream');
 
-  return {
-    default: {
-      opus: {
-        WebmDemuxer: class extends Transform {
-          _transform(chunk: Buffer, _encoding: BufferEncoding, done: (error?: Error | null) => void) {
-            if (chunk.includes(1)) {
-              this.push(Buffer.from([0xf8, 0xff, 0xfe]));
-            }
+  const opus = {
+    WebmDemuxer: class extends Transform {
+      _transform(chunk: Buffer, _encoding: BufferEncoding, done: (error?: Error | null) => void) {
+        if (chunk.includes(1)) {
+          this.push(Buffer.from([0xf8, 0xff, 0xfe]));
+        }
 
-            done();
-          }
-        },
-      },
+        done();
+      }
     },
+  };
+
+  return {
+    default: {opus},
+    opus,
   };
 });
 

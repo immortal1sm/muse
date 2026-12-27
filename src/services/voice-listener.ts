@@ -1,0 +1,373 @@
+import {inject, injectable} from 'inversify';
+import {
+  AudioPlayer,
+  AudioPlayerStatus,
+  createAudioResource,
+  StreamType,
+  VoiceConnection,
+  VoiceConnectionStatus,
+} from '@discordjs/voice';
+import {Readable} from 'node:stream';
+import {opus} from 'prism-media';
+
+const OpusDecoder = opus.Decoder;
+import {TYPES} from '../types.js';
+import Config from './config.js';
+import VoiceService from './voice.js';
+import PlayerManager from '../managers/player.js';
+import GetSongs from './get-songs.js';
+
+/**
+ * In-channel listening: taps the Discord voice connection's receiver, segments
+ * user speech using Discord's speaking events plus a silence timer,
+ * transcribes each utterance through the local whisper endpoint, requires a
+ * wake word, maps the remainder onto player commands, and answers through the
+ * voice connection with local TTS.
+ */
+
+interface GuildListener {
+  connection: VoiceConnection;
+  replyPlayer: AudioPlayer;
+  subscriptions: Map<string, {subscription: ReturnType<VoiceConnection['receiver']['subscribe']>; decoder: import('node:stream').Duplex}>;
+  buffer: Buffer;
+  speaking: boolean;
+  speechStartedAt: number | null;
+  lastVoiceAt: number;
+  silenceTimer: NodeJS.Timeout | null;
+  busy: boolean;
+}
+
+const MIN_SPEECH_MS = () => 400;
+const SILENCE_MS = () => 1200;
+const MAX_UTTERANCE_MS = () => 12000;
+/** RMS amplitude above which a PCM chunk counts as speech (16-bit mono). */
+const VOICE_RMS_THRESHOLD = 800;
+
+function monoS16le(pcm: Buffer, channelCount: number): Buffer {
+  if (channelCount <= 1) {
+    return pcm;
+  }
+
+  const bytesPerFrame = channelCount * 2;
+  const samples = Math.floor(pcm.length / bytesPerFrame);
+  const out = Buffer.alloc(samples * 2);
+  for (let i = 0; i < samples; i++) {
+    let sum = 0;
+    for (let c = 0; c < channelCount; c++) {
+      sum += pcm.readInt16LE(((i * channelCount) + c) * 2);
+    }
+
+    out.writeInt16LE(Math.round(sum / channelCount), i * 2);
+  }
+
+  return out;
+}
+
+function rms(chunk: Buffer): number {
+  const samples = Math.floor(chunk.length / 2);
+  if (samples === 0) {
+    return 0;
+  }
+
+  let sumSquares = 0;
+  for (let i = 0; i < samples; i++) {
+    const s = chunk.readInt16LE(i * 2);
+    sumSquares += s * s;
+  }
+
+  return Math.sqrt(sumSquares / samples);
+}
+
+function pcmToWav(pcm: Buffer, sampleRate: number): Buffer {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // Pulse-code modulation.
+  header.writeUInt16LE(1, 22); // Mono channel.
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28); // Byte rate.
+  header.writeUInt16LE(2, 32); // Block alignment.
+  header.writeUInt16LE(16, 34); // Bits per sample.
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+@injectable()
+export default class VoiceListener {
+  private readonly config: Config;
+  private readonly voice: VoiceService;
+  private readonly playerManager: PlayerManager;
+  private readonly getSongs: GetSongs;
+  private readonly listeners = new Map<string, GuildListener>();
+
+  constructor(@inject(TYPES.Config) config: Config,
+    @inject(TYPES.Services.Voice) voice: VoiceService,
+    @inject(TYPES.Managers.Player) playerManager: PlayerManager,
+    @inject(TYPES.Services.GetSongs) getSongs: GetSongs) {
+    this.config = config;
+    this.voice = voice;
+    this.playerManager = playerManager;
+    this.getSongs = getSongs;
+  }
+
+  isActive(guildId: string): boolean {
+    return this.listeners.has(guildId);
+  }
+
+  start(guildId: string, connection: VoiceConnection): void {
+    if (this.listeners.has(guildId)) {
+      return;
+    }
+
+    const listener: GuildListener = {
+      connection,
+      replyPlayer: new AudioPlayer(),
+      subscriptions: new Map(),
+      buffer: Buffer.alloc(0),
+      speaking: false,
+      speechStartedAt: null,
+      lastVoiceAt: 0,
+      silenceTimer: null,
+      busy: false,
+    };
+
+    connection.subscribe(listener.replyPlayer);
+
+    connection.receiver.speaking.on('start', (userId: string): void => {
+      this.onSpeakingStart(guildId, listener, userId);
+    });
+    connection.on(VoiceConnectionStatus.Destroyed, () => {
+      this.stop(guildId);
+    });
+
+    this.listeners.set(guildId, listener);
+  }
+
+  stop(guildId: string): void {
+    const listener = this.listeners.get(guildId);
+    if (!listener) {
+      return;
+    }
+
+    if (listener.silenceTimer) {
+      clearTimeout(listener.silenceTimer);
+    }
+
+    try {
+      listener.replyPlayer.stop(true);
+    } catch {}
+
+    for (const {subscription, decoder} of listener.subscriptions.values()) {
+      try {
+        subscription.destroy();
+        decoder.destroy();
+      } catch {}
+    }
+
+    this.listeners.delete(guildId);
+  }
+
+  private onSpeakingStart(guildId: string, listener: GuildListener, userId: string): void {
+    let entry = listener.subscriptions.get(userId);
+    if (!entry) {
+      const decoder = new OpusDecoder({rate: 48_000, channels: 2, frameSize: 960});
+      const subscription = listener.connection.receiver.subscribe(userId);
+      subscription.pipe(decoder);
+      decoder.on('data', (pcm: Buffer): void => {
+        this.onPcm(guildId, listener, pcm);
+      });
+      entry = {subscription, decoder};
+      listener.subscriptions.set(userId, entry);
+    }
+
+    // A fresh speaking start resets the utterance buffer window.
+    listener.buffer = Buffer.alloc(0);
+    listener.speaking = true;
+    listener.speechStartedAt = Date.now();
+    listener.lastVoiceAt = Date.now();
+  }
+
+  private onPcm(guildId: string, listener: GuildListener, pcm: Buffer): void {
+    if (!listener.speaking) {
+      return;
+    }
+
+    const mono = monoS16le(pcm, 2);
+    const loud = rms(mono) > VOICE_RMS_THRESHOLD;
+
+    if (loud) {
+      listener.buffer = Buffer.concat([listener.buffer, mono]);
+      listener.lastVoiceAt = Date.now();
+
+      if (listener.silenceTimer) {
+        clearTimeout(listener.silenceTimer);
+        listener.silenceTimer = null;
+      }
+
+      const spokenMs = Date.now() - (listener.speechStartedAt ?? Date.now());
+      if (spokenMs >= MAX_UTTERANCE_MS()) {
+        this.finalize(guildId, listener);
+        return;
+      }
+    }
+
+    if (listener.buffer.length > 0 && !listener.silenceTimer) {
+      listener.silenceTimer = setTimeout(() => {
+        if (Date.now() - listener.lastVoiceAt >= SILENCE_MS()) {
+          this.finalize(guildId, listener);
+        }
+      }, SILENCE_MS() + 50);
+    }
+  }
+
+  private finalize(guildId: string, listener: GuildListener): void {
+    listener.speaking = false;
+    listener.speechStartedAt = null;
+
+    if (listener.silenceTimer) {
+      clearTimeout(listener.silenceTimer);
+      listener.silenceTimer = null;
+    }
+
+    const audio = listener.buffer;
+    listener.buffer = Buffer.alloc(0);
+
+    const spokenMs = ((audio.length / 2) / 48_000) * 1000;
+    if (spokenMs < MIN_SPEECH_MS()) {
+      return;
+    }
+
+    if (listener.busy) {
+      return;
+    }
+
+    listener.busy = true;
+
+    void this.handleUtterance(guildId, pcmToWav(audio, 48_000))
+      .catch(() => {
+        void this.speak(listener, 'Sorry, I could not process that.');
+      })
+      .finally(() => {
+        listener.busy = false;
+      });
+  }
+
+  private async handleUtterance(guildId: string, wav: Buffer): Promise<void> {
+    const transcript = await this.voice.transcribe(wav, 'utterance.wav');
+    const lower = transcript.toLowerCase();
+    const wake = this.config.VOICE_WAKE_WORD.toLowerCase();
+
+    if (!lower.startsWith(wake)) {
+      return; // No wake word: ignore background chatter.
+    }
+
+    const listener = this.listeners.get(guildId);
+    if (!listener) {
+      return;
+    }
+
+    const command = transcript.slice(this.config.VOICE_WAKE_WORD.length).trim().replace(/^[,.!?\s]+/, '');
+
+    if (!command) {
+      await this.speak(listener, 'Yes?');
+      return;
+    }
+
+    const reply = await this.dispatch(guildId, listener, command);
+    await this.speak(listener, reply);
+  }
+
+  private async dispatch(guildId: string, listener: GuildListener, command: string): Promise<string> {
+    const player = this.playerManager.get(guildId);
+    const lower = command.toLowerCase();
+
+    if (/^(play|put on|queue)\b/.test(lower)) {
+      const query = command.replace(/^(play|put on|queue)\s*/i, '').trim();
+      if (!query) {
+        return 'Play what?';
+      }
+
+      try {
+        const [songs] = await this.getSongs.getSongs(query, 1, false);
+        if (songs.length === 0) {
+          return `I could not find anything for ${query}.`;
+        }
+
+        const queuedSong = {
+          ...songs[0],
+          addedInChannelId: listener.connection.joinConfig.channelId ?? guildId,
+          requestedBy: 'voice-wake-word',
+        };
+        const wasEmpty = player.isQueueEmpty() && !player.getCurrent();
+        player.add(queuedSong, {immediate: wasEmpty});
+        if (wasEmpty) {
+          await player.play();
+        }
+
+        return `Queued ${queuedSong.title}.`;
+      } catch {
+        return 'I could not queue that track.';
+      }
+    }
+
+    if (/^(pause|hold on)\b/.test(lower)) {
+      player.pause();
+      return 'Paused.';
+    }
+
+    if (/^(resume|continue|go on)\b/.test(lower)) {
+      await player.play();
+      return 'Resuming.';
+    }
+
+    if (/^(next|skip)\b/.test(lower)) {
+      if (!player.canGoForward(1)) {
+        return 'There is nothing to skip to.';
+      }
+
+      player.manualForward(1);
+      return 'Skipping.';
+    }
+
+    if (/^stop\b/.test(lower)) {
+      player.stop();
+      return 'Stopping playback.';
+    }
+
+    if (/^(leave|disconnect)\b/.test(lower)) {
+      this.stop(guildId);
+      player.disconnect();
+      return 'Leaving.';
+    }
+
+    if (/^shuffle\b/.test(lower)) {
+      player.shuffle();
+      return 'Shuffled.';
+    }
+
+    if (/^loop\b/.test(lower)) {
+      player.loopCurrentSong = !player.loopCurrentSong;
+      return player.loopCurrentSong ? 'Looping this song.' : 'Loop off.';
+    }
+
+    return `You said: ${command.slice(0, 120)}. I did not recognize a command.`;
+  }
+
+  private async speak(listener: GuildListener, text: string): Promise<void> {
+    try {
+      const audio = await this.voice.synthesize(text);
+      const resource = createAudioResource(Readable.from([audio]), {inputType: StreamType.Arbitrary, inlineVolume: false});
+      listener.replyPlayer.play(resource);
+      await new Promise<void>(resolve => {
+        listener.replyPlayer.once(AudioPlayerStatus.Idle, resolve);
+        setTimeout(resolve, 30_000); // Safety valve.
+      });
+    } catch {
+      // Speaking is best-effort; never crash the listener on TTS failures.
+    }
+  }
+}

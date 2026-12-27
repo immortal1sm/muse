@@ -17,5 +17,6 @@ export const TYPES = {
     SessionHistoryStore: Symbol('SessionHistoryStore'),
     SessionPlayer: Symbol('SessionPlayer'),
     Voice: Symbol('Voice'),
+    VoiceListener: Symbol('VoiceListener'),
   },
 };

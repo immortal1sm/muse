@@ -7,7 +7,8 @@ const mocks = vi.hoisted(() => ({ffmpeg: vi.fn()}));
 vi.mock('fluent-ffmpeg', () => ({default: mocks.ffmpeg}));
 vi.mock('prism-media', async () => {
   const {PassThrough} = await import('node:stream');
-  return {default: {opus: {WebmDemuxer: PassThrough}}};
+  const prismMock = {opus: {WebmDemuxer: PassThrough, Decoder: PassThrough}};
+  return {default: prismMock, ...prismMock};
 });
 vi.mock('@discordjs/voice', async importOriginal => {
   const actual = await importOriginal<typeof import('@discordjs/voice')>();

@@ -58,6 +58,9 @@ interface GuildListener {
   busy: boolean;
   savedAutoLeave: {secondsToWaitAfterQueueEmpties: number; leaveIfNoListeners: boolean};
   pendingSelection: PendingSelection | null;
+  /** Music volume to restore after ducking, pinned so overlapping replies
+   * never compound the duck. */
+  duckRestoreLevel: number | null;
 }
 
 const SELECTION_TTL_MS = () => 60_000;
@@ -149,6 +152,35 @@ function chimeWav(): Buffer {
   return chimeCache;
 }
 
+/** Normalize quiet utterances before STT: find the peak sample and scale the
+ * whole buffer toward 70% of full scale (gain capped so loud audio is never
+ * amplified). Some mics arrive so quiet that whisper returns empty
+ * transcripts without this. */
+function normalizeGain(pcm: Buffer): Buffer {
+  let peak = 0;
+  for (let i = 0; i + 1 < pcm.length; i += 2) {
+    peak = Math.max(peak, Math.abs(pcm.readInt16LE(i)));
+  }
+
+  if (peak === 0) {
+    return pcm;
+  }
+
+  const target = 23_000; // ~70% of full scale
+  const gain = Math.min(target / peak, 30);
+  if (gain <= 1.05) {
+    return pcm;
+  }
+
+  const out = Buffer.from(pcm);
+  for (let i = 0; i + 1 < out.length; i += 2) {
+    const scaled = Math.round(out.readInt16LE(i) * gain);
+    out.writeInt16LE(Math.max(-32_767, Math.min(32_767, scaled)), i);
+  }
+
+  return out;
+}
+
 @injectable()
 export default class VoiceListener {
   private readonly config: Config;
@@ -201,6 +233,7 @@ export default class VoiceListener {
       busy: false,
       savedAutoLeave,
       pendingSelection: null,
+      duckRestoreLevel: null,
     };
 
     connection.subscribe(listener.replyPlayer);
@@ -366,7 +399,8 @@ export default class VoiceListener {
     this.clearSession(listener, userId, session);
 
     const audio = session.buffer;
-    console.error(`[voice] finalize user=${userId} chunks=${session.chunkCount} bytes=${audio.length} maxRms=${session.maxRms}`);
+    const boosted = normalizeGain(audio);
+    console.error(`[voice] finalize user=${userId} chunks=${session.chunkCount} bytes=${audio.length} maxRms=${session.maxRms} boosted=${String(boosted.length === audio.length && boosted !== audio)}`);
 
     const spokenMs = ((audio.length / 2) / 48_000) * 1000;
     if (spokenMs < MIN_SPEECH_MS()) {
@@ -379,7 +413,7 @@ export default class VoiceListener {
 
     listener.busy = true;
 
-    void this.handleUtterance(guildId, userId, pcmToWav(audio, 48_000))
+    void this.handleUtterance(guildId, userId, pcmToWav(boosted, 48_000))
       .catch(error => {
         console.error(`[voice] utterance failed: ${error instanceof Error ? error.message : String(error)}`);
         void this.speak(guildId, listener, 'Sorry, I could not process that.');
@@ -554,10 +588,11 @@ export default class VoiceListener {
 
   private async playAudio(guildId: string, listener: GuildListener, audio: Buffer): Promise<void> {
     const player = this.playerManager.get(guildId);
-    const original = player.getVolume();
+    const restoreLevel = listener.duckRestoreLevel ?? player.getVolume();
+    listener.duckRestoreLevel = restoreLevel;
 
     try {
-      this.fade(player, original, this.duckTarget(original));
+      this.fade(player, player.getVolume(), this.duckTarget(restoreLevel));
       const resource = createAudioResource(Readable.from([audio]), {inputType: StreamType.Arbitrary, inlineVolume: false});
       listener.replyPlayer.play(resource);
       await new Promise<void>(resolve => {
@@ -567,7 +602,8 @@ export default class VoiceListener {
     } catch {
       // Playing is best-effort; never crash the listener on failures.
     } finally {
-      this.fade(player, player.getVolume(), original);
+      listener.duckRestoreLevel = null;
+      this.fade(player, player.getVolume(), restoreLevel);
     }
   }
 

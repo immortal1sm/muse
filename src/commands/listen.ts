@@ -45,8 +45,9 @@ export default class implements Command {
         throw new Error('not currently listening');
       }
 
-      this.voiceListener.stop(guildId);
-      await interaction.editReply(`Stopped listening. Wake word was "${this.config.VOICE_WAKE_WORD}".`);
+      await this.voiceListener.stop(guildId);
+      this.playerManager.get(guildId).disconnect();
+      await interaction.editReply('Stopped listening and left the channel.');
       return;
     }
 
@@ -69,7 +70,7 @@ export default class implements Command {
       throw new Error('not connected to a voice channel');
     }
 
-    this.voiceListener.start(guildId, active);
-    await interaction.editReply(`Listening in the voice channel. Say "${this.config.VOICE_WAKE_WORD}" followed by a command.`);
+    await this.voiceListener.start(guildId, active);
+    await interaction.editReply(`Listening in the voice channel. Say "${this.config.VOICE_WAKE_WORD}" followed by a command. I will stay connected until you use /listen stop.`);
   }
 }

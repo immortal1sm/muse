@@ -16,6 +16,8 @@ import Config from './config.js';
 import VoiceService from './voice.js';
 import PlayerManager from '../managers/player.js';
 import GetSongs from './get-songs.js';
+import {getGuildSettings} from '../utils/get-guild-settings.js';
+import {prisma} from '../utils/db.js';
 import Player from './player.js';
 
 /**
@@ -30,8 +32,9 @@ interface UserSession {
   buffer: Buffer;
   speechStartedAt: number | null;
   lastVoiceAt: number;
-  silenceTimer: NodeJS.Timeout | null;
+  endTimer: NodeJS.Timeout | null;
   chunkCount: number;
+  maxRms: number;
 }
 
 interface Unlock {
@@ -46,13 +49,12 @@ interface GuildListener {
   sessions: Map<string, UserSession>;
   unlock: Unlock | null;
   busy: boolean;
+  savedAutoLeave: {secondsToWaitAfterQueueEmpties: number; leaveIfNoListeners: boolean};
 }
 
 const MIN_SPEECH_MS = () => 400;
-const SILENCE_MS = () => 1200;
+const END_GRACE_MS = () => 1500;
 const MAX_UTTERANCE_MS = () => 12000;
-/** RMS amplitude above which a PCM chunk counts as speech (16-bit mono). */
-const VOICE_RMS_THRESHOLD = 250;
 
 function monoS16le(pcm: Buffer, channelCount: number): Buffer {
   if (channelCount <= 1) {
@@ -129,10 +131,26 @@ export default class VoiceListener {
     return this.listeners.has(guildId);
   }
 
-  start(guildId: string, connection: VoiceConnection): void {
+  async start(guildId: string, connection: VoiceConnection): Promise<void> {
     if (this.listeners.has(guildId)) {
       return;
     }
+
+    // While listening, the bot must stay in the channel: suppress the
+    // queue-empties timer and leave-if-no-listeners for this guild, and
+    // restore the original values on stop.
+    const settings = await getGuildSettings(guildId);
+    const savedAutoLeave = {
+      secondsToWaitAfterQueueEmpties: settings.secondsToWaitAfterQueueEmpties,
+      leaveIfNoListeners: settings.leaveIfNoListeners,
+    };
+    await prisma.setting.update({
+      where: {guildId},
+      data: {
+        secondsToWaitAfterQueueEmpties: 0,
+        leaveIfNoListeners: false,
+      },
+    });
 
     const listener: GuildListener = {
       connection,
@@ -141,6 +159,7 @@ export default class VoiceListener {
       sessions: new Map(),
       unlock: null,
       busy: false,
+      savedAutoLeave,
     };
 
     connection.subscribe(listener.replyPlayer);
@@ -150,22 +169,34 @@ export default class VoiceListener {
       console.error(`[voice] speaking start user=${userId}`);
       this.onSpeakingStart(guildId, listener, userId);
     });
+    connection.receiver.speaking.on('end', (userId: string): void => {
+      this.onSpeakingEnd(guildId, listener, userId);
+    });
     connection.on(VoiceConnectionStatus.Destroyed, () => {
-      this.stop(guildId);
+      void this.stop(guildId);
     });
 
     this.listeners.set(guildId, listener);
   }
 
-  stop(guildId: string): void {
+  async stop(guildId: string): Promise<void> {
     const listener = this.listeners.get(guildId);
     if (!listener) {
       return;
     }
 
+    try {
+      await prisma.setting.update({
+        where: {guildId},
+        data: listener.savedAutoLeave,
+      });
+    } catch (error: unknown) {
+      console.error(`[voice] failed to restore auto-leave settings: ${error instanceof Error ? error.message : String(error)}`);
+    }
+
     for (const [id, session] of listener.sessions.entries()) {
-      if (session.silenceTimer) {
-        clearTimeout(session.silenceTimer);
+      if (session.endTimer) {
+        clearTimeout(session.endTimer);
       }
 
       listener.sessions.delete(id);
@@ -176,8 +207,8 @@ export default class VoiceListener {
     } catch {}
 
     for (const [id, session] of listener.sessions.entries()) {
-      if (session.silenceTimer) {
-        clearTimeout(session.silenceTimer);
+      if (session.endTimer) {
+        clearTimeout(session.endTimer);
       }
 
       listener.sessions.delete(id);
@@ -223,10 +254,15 @@ export default class VoiceListener {
         buffer: Buffer.alloc(0),
         speechStartedAt: now,
         lastVoiceAt: now,
-        silenceTimer: null,
+        endTimer: null,
         chunkCount: 0,
+        maxRms: 0,
       };
       listener.sessions.set(userId, session);
+    } else if (session.endTimer) {
+      // New burst while waiting out the grace period: continue the session.
+      clearTimeout(session.endTimer);
+      session.endTimer = null;
     }
   }
 
@@ -238,46 +274,48 @@ export default class VoiceListener {
 
     const mono = monoS16le(pcm, 2);
     const level = rms(mono);
-    const loud = level > VOICE_RMS_THRESHOLD;
     session.chunkCount++;
+    session.maxRms = Math.max(session.maxRms, Math.round(level));
 
-    if (session.chunkCount % 100 === 1) {
-      console.error(`[voice] pcm user=${userId} chunkBytes=${pcm.length} rms=${Math.round(level)} loud=${String(loud)}`);
+    if (session.chunkCount % 25 === 1) {
+      console.error(`[voice] pcm user=${userId} chunk=${session.chunkCount} bytes=${pcm.length} rms=${Math.round(level)}`);
     }
 
     // Keep every chunk once the session exists (Discord's speaking events
     // mark real speech): dropping quiet chunks clipped word onsets and hurt
-    // transcription accuracy. RMS only marks ongoing speech for the
-    // silence-based end of the utterance.
+    // transcription accuracy. The utterance ends via Discord's speaking-end
+    // event plus a grace period, not via RMS silence detection.
     session.buffer = Buffer.concat([session.buffer, mono]);
 
-    if (loud) {
-      session.lastVoiceAt = Date.now();
-
-      if (session.silenceTimer) {
-        clearTimeout(session.silenceTimer);
-        session.silenceTimer = null;
-      }
-
-      const spokenMs = Date.now() - (session.speechStartedAt ?? Date.now());
-      if (spokenMs >= MAX_UTTERANCE_MS()) {
-        this.finalize(guildId, listener, userId, session);
-        return;
-      }
-    }
-
-    if (session.buffer.length > 0 && !session.silenceTimer) {
-      session.silenceTimer = setTimeout(() => {
-        if (Date.now() - session.lastVoiceAt >= SILENCE_MS()) {
-          this.finalize(guildId, listener, userId, session);
-        }
-      }, SILENCE_MS() + 50);
+    if (Date.now() - (session.speechStartedAt ?? Date.now()) >= MAX_UTTERANCE_MS()) {
+      this.finalize(guildId, listener, userId, session);
     }
   }
 
+  /** Discord reported the user stopped sending audio: finalize after a grace
+   * period in case a new burst continues the same utterance. */
+  private onSpeakingEnd(guildId: string, listener: GuildListener, userId: string): void {
+    const session = listener.sessions.get(userId);
+    if (!session) {
+      return;
+    }
+
+    console.error(`[voice] speaking end user=${userId}`);
+    if (session.endTimer) {
+      clearTimeout(session.endTimer);
+    }
+
+    session.endTimer = setTimeout(() => {
+      const live = listener.sessions.get(userId);
+      if (live) {
+        this.finalize(guildId, listener, userId, live);
+      }
+    }, END_GRACE_MS());
+  }
+
   private clearSession(listener: GuildListener, userId: string, session: UserSession): void {
-    if (session.silenceTimer) {
-      clearTimeout(session.silenceTimer);
+    if (session.endTimer) {
+      clearTimeout(session.endTimer);
     }
 
     listener.sessions.delete(userId);
@@ -287,7 +325,7 @@ export default class VoiceListener {
     this.clearSession(listener, userId, session);
 
     const audio = session.buffer;
-    console.error(`[voice] finalize user=${userId} chunks=${session.chunkCount} bytes=${audio.length}`);
+    console.error(`[voice] finalize user=${userId} chunks=${session.chunkCount} bytes=${audio.length} maxRms=${session.maxRms}`);
 
     const spokenMs = ((audio.length / 2) / 48_000) * 1000;
     if (spokenMs < MIN_SPEECH_MS()) {
@@ -418,9 +456,7 @@ export default class VoiceListener {
     }
 
     if (/^(leave|disconnect)\b/.test(lower)) {
-      this.stop(guildId);
-      player.disconnect();
-      return 'Leaving.';
+      return 'Use the slash command listen stop to disconnect me.';
     }
 
     if (/^shuffle\b/.test(lower)) {

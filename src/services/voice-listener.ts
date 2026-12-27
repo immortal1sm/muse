@@ -35,6 +35,7 @@ interface GuildListener {
   lastVoiceAt: number;
   silenceTimer: NodeJS.Timeout | null;
   busy: boolean;
+  pcmChunks: number;
 }
 
 const MIN_SPEECH_MS = () => 400;
@@ -133,11 +134,14 @@ export default class VoiceListener {
       lastVoiceAt: 0,
       silenceTimer: null,
       busy: false,
+      pcmChunks: 0,
     };
 
     connection.subscribe(listener.replyPlayer);
 
+    console.error(`[voice] listening active in guild ${guildId}`);
     connection.receiver.speaking.on('start', (userId: string): void => {
+      console.error(`[voice] speaking start user=${userId}`);
       this.onSpeakingStart(guildId, listener, userId);
     });
     connection.on(VoiceConnectionStatus.Destroyed, () => {
@@ -178,7 +182,7 @@ export default class VoiceListener {
       const subscription = listener.connection.receiver.subscribe(userId);
       subscription.pipe(decoder);
       decoder.on('data', (pcm: Buffer): void => {
-        this.onPcm(guildId, listener, pcm);
+        this.onPcm(guildId, listener, userId, pcm);
       });
       entry = {subscription, decoder};
       listener.subscriptions.set(userId, entry);
@@ -191,13 +195,14 @@ export default class VoiceListener {
     listener.lastVoiceAt = Date.now();
   }
 
-  private onPcm(guildId: string, listener: GuildListener, pcm: Buffer): void {
+  private onPcm(guildId: string, listener: GuildListener, userId: string, pcm: Buffer): void {
     if (!listener.speaking) {
       return;
     }
 
     const mono = monoS16le(pcm, 2);
     const loud = rms(mono) > VOICE_RMS_THRESHOLD;
+    listener.pcmChunks++;
 
     if (loud) {
       listener.buffer = Buffer.concat([listener.buffer, mono]);
@@ -210,7 +215,7 @@ export default class VoiceListener {
 
       const spokenMs = Date.now() - (listener.speechStartedAt ?? Date.now());
       if (spokenMs >= MAX_UTTERANCE_MS()) {
-        this.finalize(guildId, listener);
+        this.finalize(guildId, listener, userId);
         return;
       }
     }
@@ -218,13 +223,13 @@ export default class VoiceListener {
     if (listener.buffer.length > 0 && !listener.silenceTimer) {
       listener.silenceTimer = setTimeout(() => {
         if (Date.now() - listener.lastVoiceAt >= SILENCE_MS()) {
-          this.finalize(guildId, listener);
+          this.finalize(guildId, listener, userId);
         }
       }, SILENCE_MS() + 50);
     }
   }
 
-  private finalize(guildId: string, listener: GuildListener): void {
+  private finalize(guildId: string, listener: GuildListener, userId: string): void {
     listener.speaking = false;
     listener.speechStartedAt = null;
 
@@ -235,6 +240,7 @@ export default class VoiceListener {
 
     const audio = listener.buffer;
     listener.buffer = Buffer.alloc(0);
+    console.error(`[voice] finalize user=${userId} chunks=${listener.pcmChunks} bytes=${audio.length}`);
 
     const spokenMs = ((audio.length / 2) / 48_000) * 1000;
     if (spokenMs < MIN_SPEECH_MS()) {
@@ -248,7 +254,8 @@ export default class VoiceListener {
     listener.busy = true;
 
     void this.handleUtterance(guildId, pcmToWav(audio, 48_000))
-      .catch(() => {
+      .catch(error => {
+        console.error(`[voice] utterance failed: ${error instanceof Error ? error.message : String(error)}`);
         void this.speak(listener, 'Sorry, I could not process that.');
       })
       .finally(() => {
@@ -258,6 +265,11 @@ export default class VoiceListener {
 
   private async handleUtterance(guildId: string, wav: Buffer): Promise<void> {
     const transcript = await this.voice.transcribe(wav, 'utterance.wav');
+    console.error(`[voice] transcript: "${transcript}"`);
+    if (!this.listeners.has(guildId)) {
+      return;
+    }
+
     const normalize = (text: string): string => text.toLowerCase()
       .replace(/[.,!?]/g, ' ')
       .replace(/\s+/g, ' ')
@@ -268,6 +280,7 @@ export default class VoiceListener {
     const matched = wakeWords.length > 0 && wakeWords.every((word, index) => words[index] === word);
 
     if (!matched) {
+      console.error(`[voice] wake word "${this.config.VOICE_WAKE_WORD}" not matched`);
       return; // No wake word: ignore background chatter.
     }
 
@@ -277,6 +290,7 @@ export default class VoiceListener {
     }
 
     const command = words.slice(wakeWords.length).join(' ');
+    console.error(`[voice] wake word matched, command: "${command}"`);
 
     if (!command) {
       await this.speak(listener, 'Yes?');
@@ -284,6 +298,7 @@ export default class VoiceListener {
     }
 
     const reply = await this.dispatch(guildId, listener, command);
+    console.error(`[voice] reply: "${reply}"`);
     await this.speak(listener, reply);
   }
 

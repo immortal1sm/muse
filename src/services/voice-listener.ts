@@ -258,10 +258,16 @@ export default class VoiceListener {
 
   private async handleUtterance(guildId: string, wav: Buffer): Promise<void> {
     const transcript = await this.voice.transcribe(wav, 'utterance.wav');
-    const lower = transcript.toLowerCase();
-    const wake = this.config.VOICE_WAKE_WORD.toLowerCase();
+    const normalize = (text: string): string => text.toLowerCase()
+      .replace(/[.,!?]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
 
-    if (!lower.startsWith(wake)) {
+    const wakeWords = normalize(this.config.VOICE_WAKE_WORD).split(' ');
+    const words = normalize(transcript).split(' ');
+    const matched = wakeWords.length > 0 && wakeWords.every((word, index) => words[index] === word);
+
+    if (!matched) {
       return; // No wake word: ignore background chatter.
     }
 
@@ -270,7 +276,7 @@ export default class VoiceListener {
       return;
     }
 
-    const command = transcript.slice(this.config.VOICE_WAKE_WORD.length).trim().replace(/^[,.!?\s]+/, '');
+    const command = words.slice(wakeWords.length).join(' ');
 
     if (!command) {
       await this.speak(listener, 'Yes?');

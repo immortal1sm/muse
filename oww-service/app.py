@@ -2,9 +2,20 @@
 
 Streams of 16 kHz mono int16 PCM are POSTed per user; per-user model state
 is kept server-side so detection works across chunk boundaries.
+
+Memory discipline (this service once leaked several GB):
+- ONE wake-word model per user (the configured one), not the whole set
+- user states are evicted after IDLE_TTL of silence, capped at MAX_USERS
+- openWakeWord accumulates streamed audio internally (raw_data) and grows
+  without bound during continuous listening; model.reset() every
+  RESET_EVERY frames keeps those buffers bounded
+- systemd MemoryMax on the unit restarts us if we ever misbehave anyway
 """
-import io
+import base64
+import gc
 import logging
+import os
+import time
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
@@ -14,14 +25,48 @@ from pydantic import BaseModel
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("oww")
 
-MODELS_TUPLESAFE = ["alexa", "hey_jarvis", "hey_mycroft", "hey_rhasspy"]
+# The wake-word model this instance serves. openwakeword MUTATES the
+# wakeword_models list in place (names -> .onnx paths), so pass a copy.
+OWW_MODEL = os.environ.get("OWW_MODEL", "alexa")
 FRAME_SAMPLES = 1280  # 80 ms at 16 kHz
+MAX_USERS = 8
+IDLE_TTL_SECONDS = 60
+RESET_EVERY_FRAMES = 250  # ~20 s of streamed audio
 
 app = FastAPI()
 user_state: dict[str, dict] = {}
-shared_model = Model(wakeword_models=list(MODELS_TUPLESAFE), inference_framework="onnx")
-MODEL_NAMES = list(shared_model.models.keys())
-logger.info("loaded models: %s", MODEL_NAMES)
+
+
+def evict_idle_states() -> None:
+    now = time.time()
+    for key in list(user_state.keys()):
+        if now - user_state[key]["last_seen"] > IDLE_TTL_SECONDS:
+            user_state.pop(key, None)
+            gc.collect()
+
+    while len(user_state) > MAX_USERS:
+        oldest = min(user_state, key=lambda k: user_state[k]["last_seen"])
+        user_state.pop(oldest, None)
+        gc.collect()
+
+
+def get_state(user_id: str) -> dict:
+    state = user_state.get(user_id)
+    if state is None:
+        model = Model(wakeword_models=[OWW_MODEL], inference_framework="onnx")
+        state = {"model": model, "frames": 0, "last_seen": time.time()}
+        user_state[user_id] = state
+
+    return state
+
+
+def rss_kb() -> int:
+    with open("/proc/self/status", encoding="utf-8") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+
+    return 0
 
 
 class DetectRequest(BaseModel):
@@ -31,8 +76,7 @@ class DetectRequest(BaseModel):
 
 
 def decode_pcm(b64: str) -> np.ndarray:
-    raw = io.BytesIO(__import__("base64").b64decode(b64))
-    pcm = np.frombuffer(raw.getvalue(), dtype=np.int16)
+    pcm = np.frombuffer(base64.b64decode(b64), dtype=np.int16)
     if pcm.size % FRAME_SAMPLES != 0:
         raise HTTPException(status_code=400, detail="pcm must be multiples of 1280 samples")
     return pcm
@@ -40,46 +84,37 @@ def decode_pcm(b64: str) -> np.ndarray:
 
 @app.get("/models")
 def models() -> dict:
-    return {"models": MODEL_NAMES}
+    return {"models": [OWW_MODEL]}
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"users": len(user_state), "models": [OWW_MODEL], "rss_kb": rss_kb()}
 
 
 @app.post("/reset")
 def reset(userId: str) -> dict:
     user_state.pop(userId, None)
+    gc.collect()
     return {"ok": True}
 
 
 @app.post("/detect")
 def detect(req: DetectRequest) -> dict:
-    state = user_state.setdefault(userId := req.userId, {"model": Model(wakeword_models=list(MODELS_TUPLESAFE), inference_framework="onnx"), "scores": {}})
+    evict_idle_states()
     pcm = decode_pcm(req.pcm_b64)
+
+    state = get_state(req.userId)
+    model = state["model"]
     frames = pcm.reshape(-1, FRAME_SAMPLES)
-
-    peak_scores = {name: 0.0 for name in MODELS_TUPLESAFE}
-
-    def base_name(name: str) -> str:
-        # 'alexa_v0.1', 'hey_jarvis_v2_general', ... -> 'alexa', 'hey_jarvis'
-        for base in MODELS_TUPLESAFE:
-            if name == base or name.startswith(base + "_"):
-                return base
-
-        return name
+    peak = 0.0
 
     for frame in frames:
-        scores = state["model"].predict(frame)
-        for name, value in scores.items():
-            short = base_name(name)
-            peak_scores[short] = max(peak_scores.get(short, 0.0), float(value))
-            state["scores"][short] = float(value)
+        scores = model.predict(frame)
+        peak = max(peak, float(max(scores.values())))
+        state["frames"] += 1
+        if state["frames"] % RESET_EVERY_FRAMES == 0:
+            model.reset()
 
-    return {"scores": peak_scores, "frames": int(frames.shape[0])}
-
-
-@app.get("/health")
-def health() -> dict:
-    return {"users": len(user_state), "models": MODEL_NAMES}
-
-
-@app.get('/version')
-def version() -> dict:
-    return {'app': 'v2-normalized'}
+    state["last_seen"] = time.time()
+    return {"scores": {OWW_MODEL: peak}, "frames": int(frames.shape[0])}

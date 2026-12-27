@@ -3,6 +3,8 @@ Description=openWakeWord detection service for Muse voice listener
 After=network.target
 
 [Service]
+Environment=OWW_MODEL=alexa
+MemoryMax=500M
 Type=simple
 WorkingDirectory=/opt/oww
 ExecStart=/opt/oww/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 9000

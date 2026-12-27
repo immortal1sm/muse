@@ -16,6 +16,7 @@ import Config from './config.js';
 import VoiceService from './voice.js';
 import PlayerManager from '../managers/player.js';
 import GetSongs from './get-songs.js';
+import Player from './player.js';
 
 /**
  * In-channel listening: taps the Discord voice connection's receiver, segments
@@ -302,7 +303,7 @@ export default class VoiceListener {
     void this.handleUtterance(guildId, userId, pcmToWav(audio, 48_000))
       .catch(error => {
         console.error(`[voice] utterance failed: ${error instanceof Error ? error.message : String(error)}`);
-        void this.speak(listener, 'Sorry, I could not process that.');
+        void this.speak(guildId, listener, 'Sorry, I could not process that.');
       })
       .finally(() => {
         listener.busy = false;
@@ -350,13 +351,13 @@ export default class VoiceListener {
     console.error(`[voice] ${saidWakeWord ? 'wake word' : 'unlocked'} command from user=${userId}: "${command}"`);
 
     if (!command) {
-      await this.speak(listener, 'Yes?');
+      await this.speak(guildId, listener, 'Yes?');
       return;
     }
 
     const reply = await this.dispatch(guildId, listener, command);
     console.error(`[voice] reply: "${reply}"`);
-    await this.speak(listener, reply);
+    await this.speak(guildId, listener, reply);
   }
 
   private async dispatch(guildId: string, listener: GuildListener, command: string): Promise<string> {
@@ -435,9 +436,13 @@ export default class VoiceListener {
     return `You said: ${command.slice(0, 120)}. I did not recognize a command.`;
   }
 
-  private async speak(listener: GuildListener, text: string): Promise<void> {
+  private async speak(guildId: string, listener: GuildListener, text: string): Promise<void> {
+    const player = this.playerManager.get(guildId);
+    const original = player.getVolume();
+
     try {
       const audio = await this.voice.synthesize(text);
+      this.fade(player, original, this.duckTarget(original));
       const resource = createAudioResource(Readable.from([audio]), {inputType: StreamType.Arbitrary, inlineVolume: false});
       listener.replyPlayer.play(resource);
       await new Promise<void>(resolve => {
@@ -446,6 +451,34 @@ export default class VoiceListener {
       });
     } catch {
       // Speaking is best-effort; never crash the listener on TTS failures.
+    } finally {
+      this.fade(player, player.getVolume(), original);
     }
   }
+
+  /** Percentage of the current volume music drops to while Muse speaks. */
+  private duckTarget(original: number): number {
+    return Math.max(5, Math.round(original * (this.config.VOICE_DUCK_TARGET / 100)));
+  }
+
+  /** Ramp the music volume over ~0.4 s so ducking sounds smooth. */
+  private fade(player: Player, from: number, to: number): void {
+    if (from === to) {
+      return;
+    }
+
+    const delays = [100, 100, 100, 100];
+    const steps = delays.length;
+    let waited = 0;
+    for (let i = 1; i <= steps; i++) {
+      const level = Math.round(from + (((to - from) * i) / steps));
+      player.setVolume(level);
+      waited += delays[i - 1] ?? 0;
+    }
+
+    void new Promise<void>(resolve => {
+      setTimeout(resolve, waited);
+    });
+  }
 }
+

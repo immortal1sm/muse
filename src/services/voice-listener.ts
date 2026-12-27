@@ -38,11 +38,6 @@ interface UserSession {
   maxRms: number;
 }
 
-interface Unlock {
-  userId: string;
-  until: number;
-}
-
 interface PendingSelection {
   userId: string;
   options: SongMetadata[];
@@ -54,7 +49,6 @@ interface GuildListener {
   replyPlayer: AudioPlayer;
   subscriptions: Map<string, {subscription: ReturnType<VoiceConnection['receiver']['subscribe']>; decoder: import('node:stream').Duplex}>;
   sessions: Map<string, UserSession>;
-  unlock: Unlock | null;
   busy: boolean;
   savedAutoLeave: {secondsToWaitAfterQueueEmpties: number; leaveIfNoListeners: boolean};
   pendingSelection: PendingSelection | null;
@@ -229,7 +223,6 @@ export default class VoiceListener {
       replyPlayer: new AudioPlayer(),
       subscriptions: new Map(),
       sessions: new Map(),
-      unlock: null,
       busy: false,
       savedAutoLeave,
       pendingSelection: null,
@@ -442,18 +435,17 @@ export default class VoiceListener {
     // require each transcript word to START WITH the wake word instead of
     // being exactly equal.
     const saidWakeWord = wakeWords.length > 0 && wakeWords.every((word, index) => words[index]?.startsWith(word));
-    const unlocked = listener.unlock !== null
-      && listener.unlock.userId === userId
-      && Date.now() < listener.unlock.until;
 
-    if (!saidWakeWord && !unlocked) {
-      console.error(`[voice] no wake word and not unlocked for user=${userId}`);
-      return; // Background chatter before any wake word.
-    }
+    // The bot only replies to wake-word commands. The one exception is
+    // picking from a pending selection it just listed ('play B' right
+    // after the A/B/C/D query).
+    const picking = listener.pendingSelection !== null
+      && listener.pendingSelection.userId === userId
+      && Date.now() - listener.pendingSelection.createdAt < SELECTION_TTL_MS();
 
-    if (listener.unlock && listener.unlock.userId !== userId && Date.now() < listener.unlock.until) {
-      console.error(`[voice] locked to ${listener.unlock.userId}, ignoring user=${userId}`);
-      return; // Locked to another user until the unlock window expires.
+    if (!saidWakeWord && !picking) {
+      console.error(`[voice] no wake word for user=${userId}`);
+      return; // Background chatter: ignore.
     }
 
     let command: string;
@@ -463,9 +455,7 @@ export default class VoiceListener {
       command = words.join(' ');
     }
 
-    listener.unlock = {userId, until: Date.now() + (this.config.VOICE_UNLOCK_SECONDS * 1000)};
-    console.error(`[voice] ${saidWakeWord ? 'wake word' : 'unlocked'} command from user=${userId}: "${command}"`);
-
+    console.error(`[voice] ${saidWakeWord ? 'wake word' : 'selection pick'} from user=${userId}: "${command}"`);
     if (!command) {
       await this.playAudio(guildId, listener, chimeWav());
       return;

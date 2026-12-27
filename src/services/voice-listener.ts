@@ -294,6 +294,13 @@ export default class VoiceListener {
       listener.expiryTimer = null;
     }
 
+    const player = this.playerManager.get(guildId);
+    const duckRestore = listener.duckRestoreLevel;
+    listener.duckRestoreLevel = null;
+    if (duckRestore !== null && player.getVolume() !== duckRestore) {
+      this.fade(player, player.getVolume(), duckRestore);
+    }
+
     try {
       await prisma.setting.update({
         where: {guildId},
@@ -529,15 +536,24 @@ export default class VoiceListener {
   }
 
   private onDetectorWake(guildId: string, listener: GuildListener, userId: string, score: number): void {
-    const alreadyUnlocked = listener.unlock?.userId === userId && Date.now() < listener.unlock.until;
+    // Any valid window (ours or someone else's) swallows further fires;
+    // during playback the song itself can score 1.0 and would otherwise
+    // keep a window alive forever.
+    if (listener.unlock && Date.now() < listener.unlock.until) {
+      return;
+    }
+
     const windowEnds = Date.now() + (this.config.VOICE_UNLOCK_SECONDS * 1000);
     listener.unlock = {userId, until: windowEnds};
     this.scheduleUnlockExpiry(guildId, listener, windowEnds);
-    console.error(`[voice] wake detected user=${userId} score=${score.toFixed(3)}${alreadyUnlocked ? ' (already unlocked)' : ''}`);
+    console.error(`[voice] wake detected user=${userId} score=${score.toFixed(3)}`);
 
-    if (!alreadyUnlocked) {
-      void this.playAudio(guildId, listener, chimeWav());
-    }
+    // Hold the music ducked for the whole window so the command is
+    // transcribed over the song, not against it.
+    const player = this.playerManager.get(guildId);
+    listener.duckRestoreLevel = player.getVolume();
+    this.fade(player, player.getVolume(), this.config.VOICE_DUCK_TARGET);
+    void this.playAudio(guildId, listener, chimeWav());
   }
 
   private finalize(guildId: string, listener: GuildListener, userId: string, session: UserSession): void {
@@ -806,8 +822,16 @@ export default class VoiceListener {
       // Playing is best-effort; never crash the listener on failures.
     } finally {
       this.resumeUnlock(guildId, listener, pausedRemaining);
-      listener.duckRestoreLevel = null;
-      this.fade(player, player.getVolume(), restoreLevel);
+
+      if (listener.unlock && Date.now() < listener.unlock.until) {
+        // Window still open: hold the duck so follow-up commands stay
+        // transcribable; expiry (or the next reply) handles the restore.
+        listener.duckRestoreLevel = restoreLevel;
+        this.fade(player, player.getVolume(), this.config.VOICE_DUCK_TARGET);
+      } else {
+        listener.duckRestoreLevel = null;
+        this.fade(player, player.getVolume(), restoreLevel);
+      }
     }
   }
 

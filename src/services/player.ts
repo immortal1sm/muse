@@ -448,6 +448,25 @@ export default class {
     });
   }
 
+  /** Re-evaluate the built-in voice-activity ducking with CURRENT settings.
+   * Used by /listen start/stop: while the voice listener owns the volume,
+   * its fades race this ducking and the level ratchets. */
+  refreshVoiceActivityListener(settings: Setting) {
+    this.voiceActivitySessionGeneration++;
+    this.hasRegisteredVoiceActivityListener = false;
+
+    if (this.volumeBeforeVoiceActivity !== undefined) {
+      this.volumeBeforeVoiceActivity = undefined;
+      this.voiceActivityVolumeTarget = undefined;
+      this.setAudioPlayerVolume();
+    }
+
+    if (this.voiceConnection) {
+      this.registerVoiceActivityListener(settings);
+      this.hasRegisteredVoiceActivityListener = true;
+    }
+  }
+
   suppressVoiceWhenPeopleAreSpeaking(turnDownVolumeWhenPeopleSpeakTarget: number): void {
     if (!this.currentChannel) {
       return;

@@ -108,6 +108,11 @@ export default class {
     return [newSongs, extraMsg];
   }
 
+  /** Voice-query helper: metadata for the top `limit` search results. */
+  async searchCandidates(query: string, shouldSplitChapters: boolean, limit: number): Promise<SongMetadata[]> {
+    return this.youtubeAPI.searchCandidates(query, shouldSplitChapters, limit);
+  }
+
   private async youtubeVideoSearch(query: string, shouldSplitChapters: boolean): Promise<SongMetadata[]> {
     return this.youtubeAPI.search(query, shouldSplitChapters);
   }

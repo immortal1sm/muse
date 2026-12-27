@@ -56,7 +56,8 @@ interface GuildListener {
   sessions: Map<string, UserSession>;
   unlock: Unlock | null;
   busy: boolean;
-  savedAutoLeave: {secondsToWaitAfterQueueEmpties: number; leaveIfNoListeners: boolean};
+  savedGuildSettings: {secondsToWaitAfterQueueEmpties: number; leaveIfNoListeners: boolean; turnDownVolumeWhenPeopleSpeak: boolean};
+  expiryTimer: NodeJS.Timeout | null;
   pendingSelection: PendingSelection | null;
   /** Music volume to restore after ducking, pinned so overlapping replies
    * never compound the duck. */
@@ -230,15 +231,19 @@ export default class VoiceListener {
     // queue-empties timer and leave-if-no-listeners for this guild, and
     // restore the original values on stop.
     const settings = await getGuildSettings(guildId);
-    const savedAutoLeave = {
+    const savedGuildSettings = {
       secondsToWaitAfterQueueEmpties: settings.secondsToWaitAfterQueueEmpties,
       leaveIfNoListeners: settings.leaveIfNoListeners,
+      // Muse's built-in voice-activity ducking races with our fade;
+      // disable it while the listener owns the volume.
+      turnDownVolumeWhenPeopleSpeak: settings.turnDownVolumeWhenPeopleSpeak,
     };
     await prisma.setting.update({
       where: {guildId},
       data: {
         secondsToWaitAfterQueueEmpties: 0,
         leaveIfNoListeners: false,
+        turnDownVolumeWhenPeopleSpeak: false,
       },
     });
 
@@ -249,7 +254,8 @@ export default class VoiceListener {
       sessions: new Map(),
       unlock: null,
       busy: false,
-      savedAutoLeave,
+      savedGuildSettings,
+      expiryTimer: null,
       pendingSelection: null,
       duckRestoreLevel: null,
     };
@@ -283,10 +289,15 @@ export default class VoiceListener {
       }
     }
 
+    if (listener.expiryTimer) {
+      clearTimeout(listener.expiryTimer);
+      listener.expiryTimer = null;
+    }
+
     try {
       await prisma.setting.update({
         where: {guildId},
-        data: listener.savedAutoLeave,
+        data: listener.savedGuildSettings,
       });
     } catch (error: unknown) {
       console.error(`[voice] failed to restore auto-leave settings: ${error instanceof Error ? error.message : String(error)}`);
@@ -497,7 +508,9 @@ export default class VoiceListener {
       }
 
       const payload = (await response.json()) as {scores: Record<string, number>};
-      const score = payload.scores[this.config.VOICE_OWW_MODEL] ?? 0;
+      const score = Object.entries(payload.scores)
+        .filter(([name]) => name === this.config.VOICE_OWW_MODEL || name.startsWith(`${this.config.VOICE_OWW_MODEL}_`))
+        .reduce((max, [, value]) => Math.max(max, value), 0);
       const top = Object.entries(payload.scores).sort((a, b) => b[1] - a[1])[0];
       if (top && top[1] > 0.1) {
         console.error(`[voice] oww user=${userId} top=${top[0]}:${top[1].toFixed(3)} model(${this.config.VOICE_OWW_MODEL})=${score.toFixed(3)}`);
@@ -657,12 +670,11 @@ export default class VoiceListener {
       }
 
       try {
-        const [songs] = await this.getSongs.getSongs(query, 5, false);
-        if (songs.length === 0) {
+        const options = (await this.getSongs.searchCandidates(query, false, 4)).slice(0, 4);
+        if (options.length === 0) {
           return `I could not find anything for ${query}.`;
         }
 
-        const options = songs.slice(0, 4);
         listener.pendingSelection = {userId, options, createdAt: Date.now()};
         const listed = options
           .map((song, index) => `${String.fromCharCode(97 + index)}, ${song.title}`)
@@ -738,6 +750,35 @@ export default class VoiceListener {
     }, delay);
   }
 
+  /** Freeze the unlock countdown while Muse speaks, so a long query list or
+   * reply never eats the window. Returns the remaining ms, or null. */
+  private pauseUnlock(listener: GuildListener): number | null {
+    const {unlock} = listener;
+    if (!unlock || unlock.until >= Number.MAX_SAFE_INTEGER) {
+      return null;
+    }
+
+    const remaining = Math.max(0, unlock.until - Date.now());
+    unlock.until = Number.MAX_SAFE_INTEGER;
+    if (listener.expiryTimer) {
+      clearTimeout(listener.expiryTimer);
+      listener.expiryTimer = null;
+    }
+
+    return remaining;
+  }
+
+  /** Resume the countdown (and its expiry notice) after speaking finishes. */
+  private resumeUnlock(guildId: string, listener: GuildListener, remaining: number | null): void {
+    if (remaining === null || !listener.unlock) {
+      return;
+    }
+
+    const windowEnds = Date.now() + remaining;
+    listener.unlock.until = windowEnds;
+    this.scheduleUnlockExpiry(guildId, listener, windowEnds);
+  }
+
   private async speak(guildId: string, listener: GuildListener, text: string): Promise<void> {
     try {
       const audio = await this.voice.synthesize(text);
@@ -751,6 +792,7 @@ export default class VoiceListener {
     const player = this.playerManager.get(guildId);
     const restoreLevel = listener.duckRestoreLevel ?? player.getVolume();
     listener.duckRestoreLevel = restoreLevel;
+    const pausedRemaining = this.pauseUnlock(listener);
 
     try {
       this.fade(player, player.getVolume(), this.duckTarget(restoreLevel));
@@ -763,6 +805,7 @@ export default class VoiceListener {
     } catch {
       // Playing is best-effort; never crash the listener on failures.
     } finally {
+      this.resumeUnlock(guildId, listener, pausedRemaining);
       listener.duckRestoreLevel = null;
       this.fade(player, player.getVolume(), restoreLevel);
     }

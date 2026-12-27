@@ -102,6 +102,22 @@ export default class {
       : [];
   }
 
+  /** Like search, but returns metadata for the top `limit` results. */
+  async searchCandidates(query: string, shouldSplitChapters: boolean, limit: number): Promise<SongMetadata[]> {
+    const ids = (await this.searchVideoIDs(query)).slice(0, limit);
+
+    if (ids.length === 0) {
+      return [];
+    }
+
+    const videos = await this.getVideosByID(ids);
+    return ids
+      .map(id => videos.find(video => video.id === id))
+      .filter(Boolean)
+      .flatMap(video => this.getMetadataFromVideo({video: video!, shouldSplitChapters}))
+      .slice(0, limit);
+  }
+
   async findAudioFallback(song: SongMetadata): Promise<SongMetadata | null> {
     if (song.source !== MediaSource.Youtube || song.isLive) {
       return null;

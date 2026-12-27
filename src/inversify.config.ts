@@ -10,6 +10,7 @@ import PlayerManager from './managers/player.js';
 
 // Services
 import AddQueryToQueue from './services/add-query-to-queue.js';
+import VoiceService from './services/voice.js';
 import GetSongs from './services/get-songs.js';
 import YoutubeAPI from './services/youtube-api.js';
 import SpotifyAPI from './services/spotify-api.js';
@@ -65,6 +66,7 @@ container.bind(TYPES.Config).toConstantValue(new ConfigProvider());
 // Services
 container.bind<GetSongs>(TYPES.Services.GetSongs).to(GetSongs).inSingletonScope();
 container.bind<AddQueryToQueue>(TYPES.Services.AddQueryToQueue).to(AddQueryToQueue).inSingletonScope();
+container.bind<VoiceService>(TYPES.Services.Voice).to(VoiceService).inSingletonScope();
 container.bind<YoutubeAPI>(TYPES.Services.YoutubeAPI).to(YoutubeAPI).inSingletonScope();
 container.bind<SessionHistoryStore>(TYPES.Services.SessionHistoryStore).toConstantValue(new SessionHistoryStore());
 container.bind<SessionPlayer>(TYPES.Services.SessionPlayer).to(SessionPlayer).inSingletonScope();

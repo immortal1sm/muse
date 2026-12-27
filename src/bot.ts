@@ -7,6 +7,7 @@ import Command from './commands/index.js';
 import debug from './utils/debug.js';
 import handleGuildCreate from './events/guild-create.js';
 import handleVoiceStateUpdate from './events/voice-state-update.js';
+import handleVoiceMessage from './events/message-create.js';
 import errorMsg from './utils/error-msg.js';
 import {isUserInVoice} from './utils/channels.js';
 import Config from './services/config.js';
@@ -213,6 +214,15 @@ export default class {
 
     this.client.on('guildCreate', handleGuildCreate);
     this.client.on('voiceStateUpdate', handleVoiceStateUpdate);
+    this.client.on('messageCreate', message => {
+      if (!this.config.VOICE_ENABLED) {
+        return;
+      }
+
+      handleVoiceMessage(message).catch(error => {
+        console.error(`Voice-note handling failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    });
     // Discord reuses login presence when a reconnect requires a new Identify.
     this.client.options.presence = presence;
     await this.client.login();

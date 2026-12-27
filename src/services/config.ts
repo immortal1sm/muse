@@ -35,6 +35,14 @@ const CONFIG_MAP = {
   ),
   YT_DLP_PATH: firstNonEmpty(process.env.YT_DLP_PATH, process.env.MUSE_BUNDLED_YT_DLP_PATH) ?? 'yt-dlp',
   YT_DLP_AUTO_UPDATE: process.env.YT_DLP_AUTO_UPDATE === 'true',
+  VOICE_ENABLED: process.env.VOICE_ENABLED === 'true',
+  VOICE_STT_URL: process.env.VOICE_STT_URL ?? 'http://192.168.1.103:8000/v1',
+  VOICE_STT_MODEL: process.env.VOICE_STT_MODEL ?? 'large-v3-turbo',
+  VOICE_TTS_URL: process.env.VOICE_TTS_URL ?? 'http://192.168.1.103:8880/v1',
+  VOICE_TTS_MODEL: process.env.VOICE_TTS_MODEL ?? 'kokoro',
+  VOICE_TTS_VOICE: process.env.VOICE_TTS_VOICE ?? 'af_heart',
+  VOICE_API_KEY: process.env.VOICE_API_KEY ?? '',
+  VOICE_REQUEST_TIMEOUT_MS: parseInt(process.env.VOICE_REQUEST_TIMEOUT_MS ?? '120000', 10),
 } as const;
 
 const BOT_ACTIVITY_TYPE_MAP = {
@@ -64,6 +72,14 @@ export default class Config {
   readonly PLAYING_MESSAGE_UPDATE_INTERVAL_SECONDS!: number;
   readonly YT_DLP_PATH!: string;
   readonly YT_DLP_AUTO_UPDATE!: boolean;
+  readonly VOICE_ENABLED!: boolean;
+  readonly VOICE_STT_URL!: string;
+  readonly VOICE_STT_MODEL!: string;
+  readonly VOICE_TTS_URL!: string;
+  readonly VOICE_TTS_MODEL!: string;
+  readonly VOICE_TTS_VOICE!: string;
+  readonly VOICE_API_KEY!: string;
+  readonly VOICE_REQUEST_TIMEOUT_MS!: number;
 
   constructor() {
     for (const [key, value] of Object.entries(CONFIG_MAP)) {

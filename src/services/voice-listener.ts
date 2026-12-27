@@ -65,7 +65,7 @@ interface GuildListener {
 
 const SELECTION_TTL_MS = () => 60_000;
 const MIN_SPEECH_MS = () => 400;
-const END_GRACE_MS = () => 1500;
+const END_GRACE_MS = () => 3000;
 const MAX_UTTERANCE_MS = () => 12000;
 
 function monoS16le(pcm: Buffer, channelCount: number): Buffer {
@@ -415,8 +415,13 @@ export default class VoiceListener {
 
     void this.handleUtterance(guildId, userId, pcmToWav(boosted, 48_000))
       .catch(error => {
-        console.error(`[voice] utterance failed: ${error instanceof Error ? error.message : String(error)}`);
-        void this.speak(guildId, listener, 'Sorry, I could not process that.');
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`[voice] utterance failed: ${message}`);
+        // Empty transcripts are fragments/noise; dismissing them silently
+        // avoids the repeated 'sorry' loop.
+        if (!message.includes('empty transcript')) {
+          void this.speak(guildId, listener, 'Sorry, I could not process that.');
+        }
       })
       .finally(() => {
         listener.busy = false;

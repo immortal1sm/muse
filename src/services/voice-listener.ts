@@ -459,8 +459,8 @@ export default class VoiceListener {
         const option = listener.pendingSelection.options[index];
         listener.pendingSelection = null;
         if (option) {
-          this.queueSong(player, option, listener.connection.joinConfig.channelId ?? guildId, userId);
-          if (player.isQueueEmpty() && !player.getCurrent()) {
+          const wasEmpty = this.queueSong(player, option, listener.connection.joinConfig.channelId ?? guildId, userId);
+          if (wasEmpty) {
             await player.play();
           }
 
@@ -533,12 +533,14 @@ export default class VoiceListener {
     return `You said: ${command.slice(0, 120)}. I did not recognize a command.`;
   }
 
-  private queueSong(player: Player, song: SongMetadata, channelId: string, requestedBy: string): void {
+  private queueSong(player: Player, song: SongMetadata, channelId: string, requestedBy: string): boolean {
+    const wasEmpty = player.isQueueEmpty() && !player.getCurrent();
     player.add({
       ...song,
       addedInChannelId: channelId,
       requestedBy,
-    }, {immediate: player.isQueueEmpty() && !player.getCurrent()});
+    }, {immediate: wasEmpty});
+    return wasEmpty;
   }
 
   private async speak(guildId: string, listener: GuildListener, text: string): Promise<void> {
